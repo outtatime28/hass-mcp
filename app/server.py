@@ -22,6 +22,7 @@ from app.hass import (
     get_entity_statistics, get_entity_statistics_range,
 )
 from app import lovelace
+from app import automations
 
 # Type variable for generic functions
 T = TypeVar('T')
@@ -925,6 +926,136 @@ async def list_automations() -> List[Dict[str, Any]]:
         return []
 
 # We already have a list_automations tool, so no need to duplicate functionality
+
+# ---------------------------------------------------------------------------
+# Automation editing (config REST API)
+# ---------------------------------------------------------------------------
+
+async def _automation_call(coro) -> Dict[str, Any]:
+    """Run an automations.* coroutine, converting failures to {"error": ...}."""
+    try:
+        return await coro
+    except automations.AutomationError as e:
+        return {"error": str(e)}
+    except httpx.HTTPStatusError as e:
+        return {"error": f"HTTP error: {e.response.status_code} - {e.response.reason_phrase}"}
+    except httpx.RequestError as e:
+        return {"error": f"Error connecting to Home Assistant: {e}"}
+
+@mcp.tool()
+@async_handler("get_automation_config")
+async def get_automation_config(automation: str) -> Dict[str, Any]:
+    """
+    Read an automation's full config: triggers, conditions, actions, mode.
+
+    Args:
+        automation: The automation `id` (from list_automations) or its
+                    `automation.*` entity_id.
+
+    Returns:
+        {id, config, warnings}. `warnings` are best-practice findings
+        (template conditions, device_id, wrong mode, mireds, ...).
+        Only UI-managed automations (those with an `id`) can be read.
+    """
+    return await _automation_call(automations.get_automation_config(automation))
+
+@mcp.tool()
+@async_handler("create_automation")
+async def create_automation(
+    config: Dict[str, Any],
+    automation_id: Optional[str] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    Create a new automation (live; HA validates and reloads automatically)
+
+    Best practices: use native conditions (numeric_state/state/time) over
+    templates, entity_id over device_id, and pick `mode` deliberately
+    (restart for motion-light timeouts, queued for ordered work).
+    Prefer dry_run=True first and show the user the result.
+
+    Args:
+        config: Full automation config. Needs `alias`, `triggers`, `actions`;
+                optional `description`, `conditions`, `mode`, `variables`.
+                Use `trigger:`+`platform:` or the newer `triggers:`+`trigger:`.
+        automation_id: Optional id; defaults to a timestamp (like the UI).
+        dry_run: Preview and lint without saving.
+
+    Returns:
+        {saved, id, config, warnings} or a dry-run preview. Fails if the id
+        already exists.
+    """
+    return await _automation_call(automations.create_automation(config, automation_id, dry_run))
+
+@mcp.tool()
+@async_handler("update_automation")
+async def update_automation(
+    automation: str,
+    changes: Dict[str, Any],
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    Modify an existing automation (live, backed up first)
+
+    Top-level keys in `changes` are merged into the current config. Lists
+    (triggers/conditions/actions) are REPLACED, so send the full new list.
+    Set a key to null to remove it. Always preview with dry_run=True first
+    for anything non-trivial, and read the current config beforehand.
+
+    Args:
+        automation: The automation `id` or `automation.*` entity_id.
+        changes: Partial config, e.g. {"mode": "restart"} or
+                 {"actions": [...full list...]}.
+        dry_run: Return {before, after, warnings} without saving.
+
+    Returns:
+        {saved, id, backup_id, config, warnings} or a dry-run preview.
+    """
+    return await _automation_call(automations.update_automation(automation, changes, dry_run))
+
+@mcp.tool()
+@async_handler("delete_automation")
+async def delete_automation(automation: str) -> Dict[str, Any]:
+    """
+    Delete an automation (config is backed up first; restorable)
+
+    Prefer turning an automation off (automation.turn_off) when the user
+    may want it back. Confirm with the user before deleting.
+
+    Args:
+        automation: The automation `id` or `automation.*` entity_id.
+
+    Returns:
+        {deleted, id, backup_id}
+    """
+    return await _automation_call(automations.delete_automation(automation))
+
+@mcp.tool()
+@async_handler("list_automation_backups")
+async def list_automation_backups(automation_id: Optional[str] = None) -> List[Dict[str, str]]:
+    """
+    List on-disk automation backups, oldest first.
+
+    Args:
+        automation_id: Limit to one automation id (not entity_id). Omit for all.
+    """
+    try:
+        return automations.list_backups(automation_id)
+    except automations.AutomationError as e:
+        return [{"error": str(e)}]
+
+@mcp.tool()
+@async_handler("restore_automation")
+async def restore_automation(backup_id: str) -> Dict[str, Any]:
+    """
+    Restore an automation from a backup (also recreates a deleted one).
+    The current version is backed up first, so a restore is itself undoable.
+
+    Args:
+        backup_id: A backup_id from list_automation_backups.
+    """
+    return await _automation_call(automations.restore_automation(backup_id))
+
 
 @mcp.tool()
 @async_handler("restart_ha")
