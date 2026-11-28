@@ -239,11 +239,17 @@ def list_backups(ref: Optional[str] = None) -> List[Dict[str, str]]:
         return []
     if ref and not _SAFE_ID.match(ref):
         raise AutomationError(f"Invalid automation id: {ref!r}")
-    prefix = _backup_prefix(ref)
+    # Anchor on the timestamp suffix so id "hall" never matches "hall_motion".
+    if ref:
+        pattern = re.compile(
+            rf"^automation_{re.escape(ref)}_\d{{8}}T\d{{6}}_\d{{6}}Z\.json$"
+        )
+    else:
+        pattern = re.compile(r"^automation_.+\.json$")
     return [
         {"backup_id": n, "path": os.path.join(d, n)}
         for n in sorted(os.listdir(d))
-        if n.startswith(prefix) and n.endswith(".json")
+        if pattern.match(n)
     ]
 
 
