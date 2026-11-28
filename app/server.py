@@ -23,6 +23,8 @@ from app.hass import (
 )
 from app import lovelace
 from app import automations
+from app import ha_config
+from app.ws import HassWebSocketError
 
 # Type variable for generic functions
 T = TypeVar('T')
