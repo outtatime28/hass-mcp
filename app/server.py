@@ -1073,6 +1073,300 @@ async def restart_ha() -> Dict[str, Any]:
     logger.info("Restarting Home Assistant")
     return await restart_home_assistant()
 
+# ---------------------------------------------------------------------------
+# Scripts, scenes, helpers and blueprints (ha_config)
+# ---------------------------------------------------------------------------
+
+async def _cfg_call(coro) -> Dict[str, Any]:
+    """Run an ha_config coroutine, converting failures to {"error": ...}."""
+    try:
+        return await coro
+    except ha_config.ConfigError as e:
+        return {"error": str(e)}
+    except HassWebSocketError as e:
+        return {"error": f"Home Assistant WebSocket error: {e}"}
+    except httpx.HTTPStatusError as e:
+        return {"error": f"HTTP error: {e.response.status_code} - {e.response.reason_phrase}"}
+    except httpx.RequestError as e:
+        return {"error": f"Error connecting to Home Assistant: {e}"}
+
+# --- scripts ---------------------------------------------------------------
+
+@mcp.tool()
+@async_handler("get_script_config")
+async def get_script_config(script: str) -> Dict[str, Any]:
+    """
+    Read a script's full config (alias, sequence, mode, fields).
+
+    Args:
+        script: Script id (the part after `script.`) or its entity_id.
+
+    Returns:
+        {id, config, warnings}. Only UI-created scripts can be read.
+    """
+    return await _cfg_call(ha_config.get_config("script", script))
+
+@mcp.tool()
+@async_handler("create_script")
+async def create_script(
+    script_config: Dict[str, Any],
+    script_id: Optional[str] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    Create a script (live). Use dry_run=True first and show the user.
+
+    Args:
+        script_config: Needs `alias` and `sequence`; optional `mode`, `icon`,
+                       `description`, `fields`, `variables`.
+        script_id: Optional id [a-z0-9_]; defaults to a slug of the alias.
+        dry_run: Preview and lint without saving.
+
+    Returns:
+        {saved, id, entity_id, config, warnings} or a dry-run preview.
+    """
+    return await _cfg_call(ha_config.create_config("script", script_config, script_id, dry_run))
+
+@mcp.tool()
+@async_handler("update_script")
+async def update_script(script: str, changes: Dict[str, Any], dry_run: bool = False) -> Dict[str, Any]:
+    """
+    Modify a script (live, backed up first).
+
+    Top-level keys in `changes` are merged in. `sequence` is REPLACED, so send
+    the whole new list. Set a key to null to remove it. Read the script first
+    and preview with dry_run=True.
+
+    Returns:
+        {saved, id, backup_id, config, warnings} or {before, after, warnings}.
+    """
+    return await _cfg_call(ha_config.update_config("script", script, changes, dry_run))
+
+@mcp.tool()
+@async_handler("delete_script")
+async def delete_script(script: str) -> Dict[str, Any]:
+    """
+    Delete a script (backed up first; restorable). Confirm with the user first.
+
+    Returns:
+        {deleted, id, backup_id}
+    """
+    return await _cfg_call(ha_config.delete_config("script", script))
+
+# --- scenes ----------------------------------------------------------------
+
+@mcp.tool()
+@async_handler("get_scene_config")
+async def get_scene_config(scene: str) -> Dict[str, Any]:
+    """
+    Read a scene's config (name, icon, entities with stored states).
+
+    Args:
+        scene: Scene id or `scene.*` entity_id. Only UI-created scenes work;
+               scenes made at runtime with scene.create have no stored config.
+
+    Returns:
+        {id, config, warnings}
+    """
+    return await _cfg_call(ha_config.get_config("scene", scene))
+
+@mcp.tool()
+@async_handler("create_scene")
+async def create_scene(
+    scene_config: Dict[str, Any],
+    scene_id: Optional[str] = None,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    Create a scene (live). Use dry_run=True first.
+
+    Args:
+        scene_config: Needs `name` and `entities` (entity_id -> "on"/"off" or
+                      {state, attributes...}); optional `icon`.
+        scene_id: Optional id; defaults to a timestamp like the UI.
+        dry_run: Preview and lint without saving.
+    """
+    return await _cfg_call(ha_config.create_config("scene", scene_config, scene_id, dry_run))
+
+@mcp.tool()
+@async_handler("update_scene")
+async def update_scene(scene: str, changes: Dict[str, Any], dry_run: bool = False) -> Dict[str, Any]:
+    """
+    Modify a scene (live, backed up first).
+
+    `entities` merges per entity: new/changed entities are set and an entity
+    set to null is removed. Other top-level keys replace (null removes).
+    Preview with dry_run=True.
+    """
+    return await _cfg_call(ha_config.update_config("scene", scene, changes, dry_run))
+
+@mcp.tool()
+@async_handler("delete_scene")
+async def delete_scene(scene: str) -> Dict[str, Any]:
+    """Delete a scene (backed up first; restorable). Confirm with the user first."""
+    return await _cfg_call(ha_config.delete_config("scene", scene))
+
+# --- helpers ---------------------------------------------------------------
+
+@mcp.tool()
+@async_handler("list_helpers")
+async def list_helpers(domain: Optional[str] = None) -> Dict[str, Any]:
+    """
+    List UI-created helpers with their full config.
+
+    Covers input_boolean, input_button, input_number, input_select,
+    input_text, input_datetime, counter, timer and schedule. Helpers backed by
+    config entries (template, group, threshold, ...) and YAML helpers are not
+    included. `entity_id` is derived (domain + id) and assumes no rename.
+
+    Args:
+        domain: Limit to one helper domain. Omit for all.
+    """
+    return await _cfg_call(ha_config.list_helpers(domain))
+
+@mcp.tool()
+@async_handler("create_helper")
+async def create_helper(domain: str, helper_config: Dict[str, Any], dry_run: bool = False) -> Dict[str, Any]:
+    """
+    Create a helper (live). Use dry_run=True first.
+
+    Args:
+        domain: e.g. input_boolean, input_number, input_select, counter, timer.
+        helper_config: Needs `name`. Per domain: input_number {min,max,step,
+                       mode,unit_of_measurement,initial}; input_select
+                       {options,initial}; input_text {min,max,pattern,mode};
+                       input_datetime {has_date,has_time,initial}; counter
+                       {initial,step,minimum,maximum,restore}; timer
+                       {duration,restore}; all accept `icon`.
+    """
+    return await _cfg_call(ha_config.create_helper(domain, helper_config, dry_run))
+
+@mcp.tool()
+@async_handler("update_helper")
+async def update_helper(
+    domain: str, helper: str, changes: Dict[str, Any], dry_run: bool = False
+) -> Dict[str, Any]:
+    """
+    Modify a helper (live, backed up first). Only the fields in `changes`
+    are sent; others are kept. Preview with dry_run=True.
+
+    Args:
+        domain: Helper domain, e.g. input_number.
+        helper: Helper id or `<domain>.*` entity_id.
+        changes: Fields to change, e.g. {"max": 200} or {"options": [...]}.
+    """
+    return await _cfg_call(ha_config.update_helper(domain, helper, changes, dry_run))
+
+@mcp.tool()
+@async_handler("delete_helper")
+async def delete_helper(domain: str, helper: str) -> Dict[str, Any]:
+    """
+    Delete a helper (config backed up first). Entity history is lost and
+    automations using it will break, so confirm with the user first.
+    """
+    return await _cfg_call(ha_config.delete_helper(domain, helper))
+
+# --- blueprints ------------------------------------------------------------
+
+@mcp.tool()
+@async_handler("list_blueprints")
+async def list_blueprints(domain: Optional[str] = None) -> Dict[str, Any]:
+    """
+    List installed blueprints (path, name, description, source_url, input names).
+
+    Args:
+        domain: automation, script or template. Omit for automation + script.
+    """
+    return await _cfg_call(ha_config.list_blueprints(domain))
+
+@mcp.tool()
+@async_handler("get_blueprint")
+async def get_blueprint(domain: str, path: str) -> Dict[str, Any]:
+    """
+    Read a blueprint's metadata and input definitions.
+
+    Home Assistant does not expose a local blueprint's raw YAML. If it has a
+    source_url, import_blueprint(dry_run=True) returns the upstream YAML.
+
+    Args:
+        domain: automation, script or template.
+        path: e.g. `homeassistant/motion_activated_light.yaml`.
+    """
+    return await _cfg_call(ha_config.get_blueprint(domain, path))
+
+@mcp.tool()
+@async_handler("import_blueprint")
+async def import_blueprint(url: str, dry_run: bool = False) -> Dict[str, Any]:
+    """
+    Import a blueprint from a URL (GitHub, gist, HA community forum post).
+
+    Never overwrites an existing blueprint. dry_run=True returns the name,
+    inputs, validation errors and raw YAML without saving.
+    """
+    return await _cfg_call(ha_config.import_blueprint(url, dry_run))
+
+@mcp.tool()
+@async_handler("save_blueprint")
+async def save_blueprint(
+    domain: str,
+    path: str,
+    yaml_content: str,
+    source_url: Optional[str] = None,
+    allow_override: bool = False,
+) -> Dict[str, Any]:
+    """
+    Write blueprint YAML to `<config>/blueprints/<domain>/<path>`.
+
+    Home Assistant validates the YAML. Overwriting (allow_override=True)
+    cannot be backed up, so confirm with the user first.
+
+    Args:
+        domain: automation, script or template.
+        path: e.g. `user/my_blueprint.yaml`.
+        yaml_content: Full blueprint YAML including the `blueprint:` section.
+        source_url: Optional upstream URL to remember.
+        allow_override: Replace an existing file at that path.
+    """
+    return await _cfg_call(ha_config.save_blueprint(domain, path, yaml_content, source_url, allow_override))
+
+@mcp.tool()
+@async_handler("delete_blueprint")
+async def delete_blueprint(domain: str, path: str, confirm: bool = False) -> Dict[str, Any]:
+    """
+    Delete a blueprint. NOT backed up, so it needs confirm=True, which you
+    set only after the user explicitly agrees. Home Assistant refuses while
+    automations or scripts still use it.
+    """
+    return await _cfg_call(ha_config.delete_blueprint(domain, path, confirm))
+
+# --- backups ---------------------------------------------------------------
+
+@mcp.tool()
+@async_handler("list_config_backups")
+async def list_config_backups(kind: Optional[str] = None, item_id: Optional[str] = None) -> Dict[str, Any]:
+    """
+    List backups of scripts, scenes and helpers, oldest first.
+    (Automation backups: list_automation_backups.)
+
+    Args:
+        kind: script, scene or helper. Omit for all.
+        item_id: Exact id to filter on. For helpers use `<domain>__<id>`.
+    """
+    try:
+        items = ha_config.list_backups(kind, item_id)
+    except ha_config.ConfigError as e:
+        return {"error": str(e)}
+    return {"count": len(items), "backups": items}
+
+@mcp.tool()
+@async_handler("restore_config_backup")
+async def restore_config_backup(backup_id: str) -> Dict[str, Any]:
+    """
+    Restore a script, scene or helper from a backup (also recreates a deleted
+    one). The current version is backed up first, so this is undoable.
+    """
+    return await _cfg_call(ha_config.restore_backup(backup_id))
+
 @mcp.tool()
 @async_handler("call_service")
 async def call_service_tool(domain: str, service: str, data: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
